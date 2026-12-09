@@ -8,3 +8,4 @@
 *.pem
 *.log
 *.mp4
+*.backup.json
