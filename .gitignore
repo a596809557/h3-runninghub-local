@@ -1,0 +1,10 @@
+# Private runtime data, sessions, generated media and historical backups
+/data/
+/artifacts/
+/node_modules/
+.env
+.env.*
+*.key
+*.pem
+*.log
+*.mp4
