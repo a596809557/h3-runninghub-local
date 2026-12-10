@@ -8,3 +8,12 @@ test('selected plaintext backups round trip across independent stores without cr
  await assert.rejects(transfer(b,'import',{...base,backup,module:'runninghub-cn'}));assert.equal(b.list().length,0);
  assert.deepEqual(await transfer(b,'import',{...base,backup}),{imported:1,skipped:0,pending:0});assert.equal(b.cookies(b.list()[0].id)[0].value,'fixture-secret-second');assert.equal(b.list()[0].enabled,true);assert.equal((await transfer(b,'import',{...base,backup})).skipped,1);
 });
+test('file and pasted imports accept cookie arrays, headers and exported text; reject invalid batch before writing',async t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'h3-formats-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const store=new StandaloneCookieStore(dir);store.load();const base={module:'runninghub'},call=backup=>transfer(store,'import',{...base,backup});
+ assert.equal((await call('Rh-Accesstoken=one')).imported,1);
+ assert.equal((await call([{name:'Rh-Accesstoken',value:'two'}])).imported,1);
+ const backup=await transfer(store,'export',{...base,ids:store.list().map(a=>a.id)});assert.equal((await call(JSON.stringify(backup))).skipped,2);
+ await assert.rejects(call({module:'runninghub',rows:[{cookies:[{name:'Rh-Accesstoken',value:'three'}]},{cookies:[]}]}),/缺少登录/);
+ await assert.rejects(call('not-a-cookie'));assert.equal(store.list().length,2);
+});
