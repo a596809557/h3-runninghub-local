@@ -1,6 +1,7 @@
 'use strict';
 const {MODULES}=require('./module-registry');
-const sizes={'1280x720':['16:9','768p'],'720x1280':['9:16','768p'],'1920x1080':['16:9','1080p'],'1080x1920':['9:16','1080p'],'1080x1080':['1:1','1080p']};
+const {sizeOptions,defaults}=require('./video-capabilities');
+const sizes=Object.fromEntries(sizeOptions.map(o=>[o.size,o]));
 function bad(message,status=400){throw Object.assign(new Error(message),{status});}
 async function input(req,jsonBody){
  const type=req.headers['content-type']||'';let b;
@@ -11,9 +12,12 @@ async function input(req,jsonBody){
   b=Object.fromEntries(form);
  }else bad('请使用 JSON 或 multipart/form-data',415);
  if(!b||typeof b!=='object'||Array.isArray(b))bad('需要参数对象');
- for(const k of Object.keys(b))if(!['model','prompt','size','seconds'].includes(k))bad('不支持的参数：'+k);
- const size=b.size??'1080x1080';if(!Object.hasOwn(sizes,size))bad('size 仅支持 '+Object.keys(sizes).join(', '));
- return {model:b.model==='sora-2'?'minimax-h3':(b.model??'minimax-h3'),prompt:b.prompt,ratio:sizes[size][0],quality:sizes[size][1],duration:b.seconds??10};
+ for(const k of Object.keys(b))if(!['model','prompt','size','seconds','ratio','quality'].includes(k))bad('不支持的参数：'+k);
+ let preset=defaults;
+ if(b.size!==undefined){if(!Object.hasOwn(sizes,b.size))bad('size 仅支持 '+Object.keys(sizes).join(', '));preset=sizes[b.size];
+  if(b.ratio!==undefined&&b.ratio!==preset.ratio||b.quality!==undefined&&b.quality!==preset.quality)bad('size 与 ratio / quality 冲突');
+ }
+ return {model:b.model==='sora-2'?'minimax-h3':(b.model??'minimax-h3'),prompt:b.prompt,ratio:b.ratio??preset.ratio,quality:b.quality??preset.quality,duration:b.seconds??defaults.duration};
 }
 function video(j){const status=({completed:'completed',failed:'failed','review-required':'failed',queued:'queued'})[j.status]||'in_progress';return {id:j.id,object:'video',model:MODULES.runninghub.modelId,status,created_at:Math.floor(Date.parse(j.createdAt)/1000),seconds:String(j.parameters.duration),progress:status==='completed'?100:0,...(status==='failed'?{error:{code:j.reviewRequired?'review_required':'generation_failed',message:j.error||'视频生成失败'}}:{})};}
 module.exports={input,video};

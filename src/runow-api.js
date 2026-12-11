@@ -4,8 +4,8 @@ const fs=require('node:fs/promises');
 const {createReadStream}=require('node:fs');
 const path=require('node:path');
 const crypto=require('node:crypto');
-const {RATIOS,QUALITIES}=require('./runow-page');
 const {MODULES,moduleForModel}=require('./module-registry');
+const parameters=require('./video-capabilities');
 
 const BODY_LIMIT=2*1024*1024,RESOURCE_LIMIT=100*1024*1024,RESOURCE_COUNT=8;
 const MODULE_ID='runninghub',MODULE_NAME='RunningHub',MODEL_ID='minimax-h3',MODEL_NAME='MiniMax H3';
@@ -15,12 +15,9 @@ function normalize(input){
  if(!input||typeof input!=='object'||Array.isArray(input))throw fail('请求体必须是 JSON 对象');
  const prompt=String(input.prompt??input.text??'').trim();if(!prompt||prompt.length>8000)throw fail('prompt 必须为 1 到 8000 个字符');
  const requestedModel=String(input.model??MODEL_NAME).trim(),model=moduleForModel(requestedModel);if(!model)throw fail(`model 仅支持 ${Object.values(MODULES).map(m=>m.modelName).join(', ')}`);
- const defaultQuality=model.id==='dola'?'768p':['chatgpt','higgsfield'].includes(model.id)?'720p':'1080p';
- const ratio=String(input.ratio??'Auto'),quality=String(input.quality??defaultQuality),duration=Number(input.duration??model.defaultDuration);
- if(!RATIOS.has(ratio))throw fail(`ratio 仅支持 ${[...RATIOS].join(', ')}`);
- if(!QUALITIES.has(quality))throw fail(`quality 仅支持 ${[...QUALITIES].join(', ')}`);
- const allowedQualities=model.id==='chatgpt'?['480p','720p']:model.id==='higgsfield'?['720p']:model.id==='dola'?['768p']:['480p','768p','1080p'];
- if(!allowedQualities.includes(quality))throw fail(`${model.modelName} 的 quality 仅支持 ${allowedQualities.join(', ')}`);
+ const ratio=String(input.ratio??model.defaults.ratio),quality=String(input.quality??model.defaults.quality),duration=Number(input.duration??model.defaultDuration);
+ if(!model.ratios.includes(ratio))throw fail(`ratio 仅支持 ${model.ratios.join(', ')}`);
+ if(!model.qualities.includes(quality))throw fail(`${model.modelName} 的 quality 仅支持 ${model.qualities.join(', ')}`);
  if(!Number.isInteger(duration)||!model.durations.includes(duration))throw fail(`${model.modelName} 的 duration 仅支持 ${model.durations.join(', ')} 秒`);
  const raw=input.resources??input.multimodalResources??[];if(!Array.isArray(raw)||raw.length>RESOURCE_COUNT)throw fail(`resources 必须是数组，最多 ${RESOURCE_COUNT} 个`);
  const resources=raw.map((item,index)=>{if(typeof item==='string')item={url:item};if(!item||typeof item!=='object')throw fail(`resources[${index}] 无效`);if(item.url){let url;try{url=new URL(item.url);}catch{throw fail(`resources[${index}].url 无效`);}if(!['http:','https:'].includes(url.protocol))throw fail('资源 URL 仅支持 HTTP/HTTPS');return {url:url.href,name:String(item.name||path.basename(url.pathname)||`resource-${index+1}`).slice(0,120)};}if(item.data){if(typeof item.data!=='string'||item.data.length>BODY_LIMIT)throw fail(`resources[${index}].data 无效`);return {data:item.data,name:String(item.name||`resource-${index+1}`).slice(0,120)};}throw fail(`resources[${index}] 需要 url 或 base64 data`);});
@@ -38,7 +35,7 @@ async function restoreInput(root,job){
  if(resources.length!==(job.parameters?.resourceCount||0))throw new Error(`恢复素材不完整：需要 ${job.parameters?.resourceCount||0} 个，实际 ${resources.length} 个`);
  return{model:model.modelName,module:model.id,prompt:job.parameters.prompt,resources,ratio:job.parameters.ratio,quality:job.parameters.quality,duration:job.parameters.duration};
 }
-async function startRunowApi({root,selectWorkbench,run,getCapacity,port=32190,host='0.0.0.0',sameAccountRetryLimit=2,sameAccountRetryMs=2000}){
+async function startRunowApi({apiKey='',validateApiKey,root,selectWorkbench,run,getCapacity,port=32190,host='0.0.0.0',sameAccountRetryLimit=2,sameAccountRetryMs=2000}){
  await fs.mkdir(root,{recursive:true});const jobs=new Map(),keys=new Map(),busy=new Set(),recovered=[];
  const persist=async job=>{const clean={...job};delete clean.reservation;const temp=path.join(root,job.id+'.json.tmp'),file=path.join(root,job.id+'.json');await fs.writeFile(temp,JSON.stringify(clean,null,2));await fs.rename(temp,file);};
  for(const name of await fs.readdir(root)){if(!/^[a-f0-9-]{36}\.json$/.test(name))continue;try{const job=JSON.parse(await fs.readFile(path.join(root,name),'utf8'));if(!['completed','failed','review-required'].includes(job.status)&&(job.projectUrl||job.upstreamTaskId)){job.status='review-required';job.error='服务中断前已有上游项目，请核对原任务；未重新提交。';job.updatedAt=new Date().toISOString();await persist(job);}else if(!['completed','failed','review-required'].includes(job.status)){job.status='queued';job.error='服务重启，原任务已自动恢复排队';if(job.parameters?.model!=='seedance2.5')job.accountId=undefined;job.projectUrl=undefined;job.updatedAt=new Date().toISOString();await persist(job);recovered.push(job);}jobs.set(job.id,job);if(job.idempotencyKey)keys.set(job.idempotencyKey,job.id);}catch{}}
@@ -70,13 +67,18 @@ async function startRunowApi({root,selectWorkbench,run,getCapacity,port=32190,ho
  const compat=require('./video-compat');
  const server=http.createServer(async(req,res)=>{
   let compatible=false;
-  res.setHeader('Access-Control-Allow-Origin','*');res.setHeader('Access-Control-Allow-Methods','GET, POST, OPTIONS');res.setHeader('Access-Control-Allow-Headers','Content-Type, Idempotency-Key');res.setHeader('Access-Control-Expose-Headers','Content-Disposition');
+  res.setHeader('Access-Control-Allow-Origin','*');res.setHeader('Access-Control-Allow-Methods','GET, POST, OPTIONS');res.setHeader('Access-Control-Allow-Headers','Content-Type, Idempotency-Key, Authorization');res.setHeader('Access-Control-Expose-Headers','Content-Disposition');
   const send=(status,value)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(compatible&&value.statusUrl?compat.video(value):value));};
   try{
    if(req.method==='OPTIONS'){res.writeHead(204);res.end();return;}const url=new URL(req.url,'http://127.0.0.1');
+   const bearer=/^Bearer ([^\s]+)$/.exec(req.headers.authorization||'')?.[1]||'';
+   if (validateApiKey ? !validateApiKey(bearer) : apiKey && req.headers.authorization !== 'Bearer ' + apiKey) {
+    res.setHeader('WWW-Authenticate', 'Bearer');
+    return send(401, {error: {message: '需要有效的视频 API 密钥'}});
+   }
    compatible=/^\/v1\/(models|videos(?:\/[a-f0-9-]{36}(?:\/content)?)?)$/.test(url.pathname);
    if(compatible){
-    if(url.pathname==='/v1/models'&&req.method==='GET')return send(200,{object:'list',data:[{id:MODEL_ID,object:'model',created:0,owned_by:'local'}]});
+    if(url.pathname==='/v1/models'&&req.method==='GET')return send(200,{object:'list',data:[{id:MODEL_ID,object:'model',created:0,owned_by:'local',...parameters,referenceImage:false}]});
     url.pathname='/api'+url.pathname.replace(/\/content$/,'/file');
    }
    if(url.pathname==='/api/v1/capacity'&&req.method==='GET'){const requested=String(url.searchParams.get('model')||MODEL_NAME),model=moduleForModel(requested);if(!model)throw fail('model 无效');const value=getCapacity?await getCapacity({module:model.id,model:model.modelName}):{total:0,busy:0,available:0};return send(200,{module:model.id,model:model.modelName,total:Math.max(0,Number(value.total)||0),busy:Math.max(0,Number(value.busy)||0),available:Math.max(0,Number(value.available)||0)});}
@@ -93,7 +95,7 @@ async function startRunowApi({root,selectWorkbench,run,getCapacity,port=32190,ho
     setImmediate(()=>runJob(job,input,resources,target));return;
    }
    const m=/^\/api\/v1\/(?:runow\/)?videos\/([a-f0-9-]{36})(\/file)?$/.exec(url.pathname);if(m&&req.method==='GET'){const job=jobs.get(m[1]);if(!job)throw fail('任务不存在',404);if(!m[2])return send(200,publicJob(job));if(job.status==='failed')throw fail(job.error||'视频生成失败',409);if(job.status!=='completed')throw fail('视频尚未完成',409);const file=path.join(root,job.id,job.file),stat=await fs.stat(file);res.writeHead(200,{'Content-Type':'video/mp4','Content-Length':stat.size,'Content-Disposition':`attachment; filename="${job.id}.mp4"`,'Cache-Control':'no-store'});createReadStream(file).pipe(res);return;}
-   if(url.pathname==='/api/v1/models'&&req.method==='GET')return send(200,{object:'list',data:Object.values(MODULES).map(m=>({id:m.modelName,slug:m.modelId,object:'model',module:m.id,status:m.status,durations:m.durations,defaultDuration:m.defaultDuration,capabilities:['text-to-video','image-to-video','audio-reference','video-reference']}))});
+   if(url.pathname==='/api/v1/models'&&req.method==='GET')return send(200,{object:'list',data:Object.values(MODULES).map(m=>({id:m.modelName,slug:m.modelId,object:'model',module:m.id,status:m.status,...parameters,defaultDuration:m.defaultDuration,capabilities:['text-to-video','image-to-video','audio-reference','video-reference']}))});
    if((url.pathname==='/api/v1/runow/health'||url.pathname==='/api/v1/health')&&req.method==='GET')return send(200,{ok:true,service:'video-generation',model:MODEL_NAME,modelId:MODEL_ID,dailyLimit:1});
    throw fail('接口或方法不存在',404);
   }catch(e){if(!res.headersSent)send(e.status||500,{error:{message:e.status?e.message:'接口内部错误'}});else res.destroy();}

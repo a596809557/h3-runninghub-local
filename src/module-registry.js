@@ -1,8 +1,9 @@
 'use strict';
+const parameters=require('./video-capabilities');
 
 // Internal module identifiers are deliberately separate from public model ids.
 const MODULES = Object.freeze({
-  runninghub: { id: 'runninghub', name: 'RunningHub', modelId: 'minimax-h3', modelName: 'MiniMax H3', status: 'active', durations: Object.freeze([4,5,6,7,8,9,10,11,12,13,14,15]), defaultDuration: 4 },
+  runninghub: { id: 'runninghub', name: 'RunningHub', modelId: 'minimax-h3', modelName: 'MiniMax H3', status: 'active', ...parameters, defaultDuration: parameters.defaults.duration },
 });
 
 function moduleForModel(model) {
